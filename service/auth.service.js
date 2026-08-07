@@ -1,6 +1,6 @@
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
-const { pool } = require("../config/database");
+const authRepo = require("../repository/auth.repository");
 
 function createError(message, statusCode) {
   const error = new Error(message);
@@ -12,32 +12,26 @@ async function registerUser({ name, email, password }) {
   const normalizedName = name.trim();
   const normalizedEmail = email.trim().toLowerCase();
 
-  const [existingUsers] = await pool.execute(
-    "SELECT id FROM users WHERE email = ? LIMIT 1",
-    [normalizedEmail]
-  );
+  const existingUser = await authRepo.findUserByEmail(normalizedEmail);
 
-  if (existingUsers.length > 0) {
-    throw createError(
-      "A user with this email already exists",
-      409
-    );
+  if (existingUser) {
+    throw createError("A user with this email already exists", 409);
   }
 
   const passwordHash = await bcrypt.hash(password, 12);
 
   try {
-    const [result] = await pool.execute(
-      "INSERT INTO users (name, email, password_hash, role, is_active) VALUES (?, ?, ?, ?, ?)",
-      [normalizedName, normalizedEmail, passwordHash, "user", 1]
-    );
-    return getUserById(result.insertId);
+    const insertId = await authRepo.createUser(normalizedName, normalizedEmail, passwordHash);
+    const newUser = await authRepo.findUserById(insertId);
+    
+    if (!newUser) {
+      throw createError("User creation failed", 500);
+    }
+    
+    return newUser;
   } catch (error) {
     if (error.code === "ER_DUP_ENTRY") {
-      throw createError(
-        "A user with this email already exists",
-        409
-      );
+      throw createError("A user with this email already exists", 409);
     }
     throw error;
   }
@@ -46,48 +40,41 @@ async function registerUser({ name, email, password }) {
 async function loginUser({ email, password }) {
   const normalizedEmail = email.trim().toLowerCase();
   
-  const [users] = await pool.execute(
-    "SELECT id, name, email, password_hash, role, is_active FROM users WHERE email = ? LIMIT 1",
-    [normalizedEmail]
-  );
+  const user = await authRepo.findUserByEmail(normalizedEmail);
 
-  if (users.length === 0) {
+  if (!user) {
     throw createError("Invalid email or password", 401);
   }
-
-  const user = users[0];
 
   if (!user.is_active) {
     throw createError("Your account is disabled", 403);
   }
 
-  const passwordMatches = await bcrypt.compare(
-    password,
-    user.password_hash
-  );
+  const passwordMatches = await bcrypt.compare(password, user.password_hash);
 
   if (!passwordMatches) {
     throw createError("Invalid email or password", 401);
   }
 
+  // 15-Minute Access Token
   const token = jwt.sign(
-    {
-      userId: user.id,
-      email: user.email,
-      role: user.role
-    },
+    { userId: user.id, email: user.email, role: user.role },
     process.env.JWT_SECRET,
-    {
-      expiresIn: process.env.JWT_EXPIRES_IN || "1h",
-      issuer: "login-backend",
-      audience: "login-backend-users"
-    }
+    { expiresIn: "15m", issuer: "login-backend", audience: "login-backend-users" }
+  );
+
+  // 7-Day Refresh Token (Requires JWT_REFRESH_SECRET in your .env file)
+  const refreshToken = jwt.sign(
+    { userId: user.id },
+    process.env.JWT_REFRESH_SECRET || "fallback_refresh_secret",
+    { expiresIn: "7d" }
   );
 
   return {
     token,
+    refreshToken,
     tokenType: "Bearer",
-    expiresIn: process.env.JWT_EXPIRES_IN || "1h",
+    expiresIn: "15m",
     user: {
       id: user.id,
       name: user.name,
@@ -98,20 +85,17 @@ async function loginUser({ email, password }) {
 }
 
 async function getUserById(userId) {
-  const [users] = await pool.execute(
-    "SELECT id, name, email, role, is_active, created_at, updated_at FROM users WHERE id = ? LIMIT 1",
-    [userId]
-  );
+  const user = await authRepo.findUserById(userId);
 
-  if (users.length === 0) {
+  if (!user) {
     throw createError("User not found", 404);
   }
 
-  return users[0];
+  return user;
 }
 
 module.exports = {
   registerUser,
   loginUser,
   getUserById
-};          
+};
